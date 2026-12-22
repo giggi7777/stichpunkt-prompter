@@ -201,7 +201,7 @@ function same(w,k){
   return false;
 }
 
-let S,items=[],tmp=null,phraseDone=0,seen='',t0=null,tAcc=0,lastCur=-1;
+let S,items=[],tmp=null,phraseDone=0,t0=null,tAcc=0,lastCur=-1;
 const store={get(){try{return JSON.parse(localStorage.getItem('spp.v1')||'null')}catch(e){return null}},set(v){try{localStorage.setItem('spp.v1',JSON.stringify(v))}catch(e){}}};
 const save=()=>store.set({src:S.src,fs:S.fs,sens:S.sens,goal:S.goal});
 
@@ -211,66 +211,85 @@ function setSrc(src,keep){
 }
 
 function need(i,ratio){const it=items[i],n=it.kws.length;if(!n)return 1;return it.type==='h'?1:Math.max(1,Math.ceil(ratio*n))}
+// Wartet die App am Zeilenende? waitLine = Zeile, deren wichtige Wörter schon alle
+// gesagt sind; waitLeft = wie viele Wörter der Zeile danach noch kommen.
+let waitLine=-1,waitLeft=0,waitT=0;
+function tail(i){
+  const it=items[i];if(it.type==='h')return 0;
+  let idx=0,last=-1;
+  for(const t of it.tokens)if(t.n){if(t.k>=0&&S.hits[i].has(t.k))last=idx;idx++}
+  return Math.min(12,idx-1-last);
+}
+function step(to){S.cur=to;waitLine=-1;clearTimeout(waitT)}
 function advance(H){
   const [cmp,jmp]=SENS[S.sens];let moved=false,go=true;
   while(go){
     go=false;
-    if(S.cur<items.length&&H[S.cur].size>=need(S.cur,cmp)){S.cur++;moved=go=true;continue}
+    if(S.cur<items.length&&H[S.cur].size>=need(S.cur,cmp)){
+      if(waitLine!==S.cur){waitLine=S.cur;waitLeft=tail(S.cur)}
+      if(waitLeft<=0){step(S.cur+1);moved=go=true;continue}
+    }
     for(let j=S.cur+1;j<Math.min(items.length,S.cur+LOOK+1);j++){
       const n=items[j].kws.length,near=j===S.cur+1,req=items[j].type==='h'||n<=2||(near&&n<=3)?1:Math.max(2,Math.ceil(jmp*n));
       const strong=req>1||[...H[j]].some(k=>items[j].kws[k].length>=5);
-      if(H[j].size>=req&&strong){S.cur=j;moved=go=true;break}
+      if(H[j].size>=req&&strong){step(j);moved=go=true;break}
     }
   }
   return moved;
 }
 // Wieder einfangen: Hat die App Zeilen verpasst, sucht sie in den zuletzt gehörten
-// Wörtern die Zeile, an der du gerade bist (bis RESCUE Zeilen voraus), und springt hin.
+// fremden Wörtern die Zeile, an der du gerade bist (bis RESCUE Zeilen voraus).
 const RECENT=14,RESCUE=6;let recent=[];
 function rescue(){
+  if(recent.length<3)return false; // erst bei klaren Anzeichen, dass du weiter bist
   const end=Math.min(items.length-1,S.cur+RESCUE);
   for(let j=S.cur+1;j<=end;j++){
     const it=items[j],n=it.kws.length;if(!n)continue;
     const found=new Set();
     it.kws.forEach((kw,k)=>{if(recent.some(w=>same(w,kw)))found.add(k)});
-    let ok=found.size>=Math.min(2,n);
-    if(!ok&&found.size===1&&it.type!=='h'){
-      // ein einzelnes Wort reicht nur, wenn es lang ist und in keiner Zeile davor vorkommt
-      const kw=it.kws[[...found][0]];
-      ok=kw.length>=6&&!items.slice(S.cur,j).some(o=>o.kws.some(x=>same(kw,x)));
-    }
-    if(ok){
-      found.forEach(k=>S.hits[j].add(k));S.cur=j;recent=[];advance(S.hits);return true;
-    }
+    let ok=found.size>=Math.min(2,n)&&(n>1||it.kws[0].length>=6);
+    if(ok&&n===1)ok=!items.slice(S.cur,j).some(o=>o.tokens.some(t=>t.n&&same(it.kws[0],t.n)));
+    if(ok){found.forEach(k=>S.hits[j].add(k));step(j);recent=[];advance(S.hits);return true}
   }
   return false;
 }
+const own=w=>items.slice(Math.max(0,S.cur-1),S.cur+1).some(o=>o.tokens.some(t=>t.n&&same(w,t.n)));
 
 // Jedes erkannte Wort zählt sofort und bleibt gezählt. phraseDone = wie viele Wörter
-// des laufenden Textes schon verarbeitet sind. Auch das letzte Wort zählt sofort,
-// damit die App nach einer Sprechpause nicht auf das nächste Wort wartet.
+// des laufenden Textes schon verarbeitet sind.
+let prevHead=[];
 function feed(text,final,reset){
   const raw=String(text||'').split(/\s+/).filter(Boolean);
-  // Neuer Text statt Fortsetzung (Browser hat neu angefangen)? Dann von vorn zählen.
-  const head=raw.slice(0,Math.min(3,phraseDone)).map(norm).join(' ');
-  if(phraseDone&&(raw.length<phraseDone||head!==seen))phraseDone=0;
+  if(phraseDone){
+    // Safari bessert den bisherigen Text oft nach. Nur wenn es wirklich ein neuer Text
+    // ist, wird von vorn gezählt – sonst würden Wörter doppelt zählen.
+    const b=raw.slice(0,5).map(norm),ov=b.filter(x=>prevHead.includes(x)).length;
+    if(raw.length<phraseDone/2||(prevHead.length>=2&&ov<Math.min(prevHead.length,b.length)/2))phraseDone=0;
+    else phraseDone=Math.min(phraseDone,raw.length);
+  }
   const upto=raw.length;
   for(let x=phraseDone;x<upto;x++){
+    if(waitLine===S.cur)waitLeft--;
     const w=norm(raw[x]);
-    if(!w||STOP.has(w))continue;
-    let used=false;
-    for(let i=S.cur;i<Math.min(items.length,S.cur+LOOK+1);i++){
-      const k=items[i].kws.findIndex((kw,j)=>!S.hits[i].has(j)&&same(w,kw));
-      if(k>=0){S.hits[i].add(k);used=true;break}
+    if(w&&!STOP.has(w)){
+      let used=false;
+      // Wörter, die in der aktuellen (oder vorigen) Zeile stehen, zählen nur dort –
+      // sie schieben dich nie in die nächste Zeile.
+      const mine=own(w);
+      for(let i=S.cur;i<Math.min(items.length,mine?S.cur+1:S.cur+LOOK+1);i++){
+        const k=items[i].kws.findIndex((kw,j)=>!S.hits[i].has(j)&&same(w,kw));
+        if(k>=0){S.hits[i].add(k);used=true;break}
+      }
+      if(!used&&!mine&&!items.slice(S.cur+1,S.cur+2).some(o=>o.tokens.some(t=>t.n&&same(w,t.n)))){recent.push(w);if(recent.length>RECENT)recent.shift()}
     }
-    // nur Wörter, die nirgends in der vorigen, aktuellen oder nächsten Zeile stehen,
-    // helfen beim Wiederfinden: sie zeigen, dass du schon weiter bist
-    if(!used&&!items.slice(Math.max(0,S.cur-1),S.cur+2).some(o=>o.tokens.some(t=>t.n&&same(w,t.n)))){recent.push(w);if(recent.length>RECENT)recent.shift()}
-    if(advance(S.hits))recent=[]; // normaler Fortschritt: alte Spuren verwerfen
-    else rescue();
+    if(advance(S.hits))recent=[];
+    else if(w&&!STOP.has(w))rescue();
   }
   phraseDone=reset?0:Math.max(phraseDone,upto);
-  seen=reset?'':raw.slice(0,3).map(norm).join(' ');
+  prevHead=reset?[]:raw.slice(0,5).map(norm);
+  // Kurze Sprechpause, obwohl alle wichtigen Wörter gesagt sind: Zeile ist fertig.
+  clearTimeout(waitT);
+  if(waitLine===S.cur)waitT=setTimeout(()=>{if(waitLine===S.cur){step(S.cur+1);recent=[];draw()}},900);
   showLive(text,final&&reset);
   draw();
 }
@@ -306,7 +325,7 @@ function drawPrev(){
   $('prev').innerHTML=items.length?items.map((it,i)=>itemHTML(it,i,null,'','')).join(''):'<small>Noch keine Stichpunkte.</small>';
 }
 
-function go(i){startClock();recent=[];S.cur=Math.max(0,Math.min(items.length,i));draw()}
+function go(i){startClock();recent=[];waitLine=-1;clearTimeout(waitT);S.cur=Math.max(0,Math.min(items.length,i));draw()}
 function reset(){S.cur=0;S.hits=items.map(()=>new Set());finals='';tAcc=0;t0=null;lastCur=-1;$('live').textContent='Bereit.';draw();tick()}
 
 function startClock(){if(t0===null)t0=Date.now()}
