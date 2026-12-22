@@ -199,7 +199,7 @@ function same(w,k){
   return false;
 }
 
-let S,items=[],tmp=null,phraseDone=0,t0=null,tAcc=0,lastCur=-1;
+let S,items=[],tmp=null,phraseDone=0,seen='',t0=null,tAcc=0,lastCur=-1;
 const store={get(){try{return JSON.parse(localStorage.getItem('spp.v1')||'null')}catch(e){return null}},set(v){try{localStorage.setItem('spp.v1',JSON.stringify(v))}catch(e){}}};
 const save=()=>store.set({src:S.src,fs:S.fs,sens:S.sens,goal:S.goal});
 
@@ -215,28 +215,34 @@ function advance(H){
     go=false;
     if(S.cur<items.length&&H[S.cur].size>=need(S.cur,cmp)){S.cur++;moved=go=true;continue}
     for(let j=S.cur+1;j<Math.min(items.length,S.cur+LOOK+1);j++){
-      const n=items[j].kws.length,req=items[j].type==='h'||n<=2?1:Math.max(2,Math.ceil(jmp*n));
+      const n=items[j].kws.length,near=j===S.cur+1,req=items[j].type==='h'||n<=2||(near&&n<=3)?1:Math.max(2,Math.ceil(jmp*n));
       const strong=req>1||[...H[j]].some(k=>items[j].kws[k].length>=5);
       if(H[j].size>=req&&strong){S.cur=j;moved=go=true;break}
     }
   }
   return moved;
 }
-function feed(text,final){
-  const ws=String(text||'').split(/\s+/).map(norm).filter(w=>w&&!STOP.has(w));
-  const H=S.hits.map(s=>new Set(s));
-  let moved=false;
-  for(let x=phraseDone;x<ws.length;x++){
-    const w=ws[x];
+// Jedes erkannte Wort zählt sofort und bleibt gezählt. phraseDone = wie viele Wörter
+// des laufenden Textes schon verarbeitet sind. Auch das letzte Wort zählt sofort,
+// damit die App nach einer Sprechpause nicht auf das nächste Wort wartet.
+function feed(text,final,reset){
+  const raw=String(text||'').split(/\s+/).filter(Boolean);
+  // Neuer Text statt Fortsetzung (Browser hat neu angefangen)? Dann von vorn zählen.
+  const head=raw.slice(0,Math.min(3,phraseDone)).map(norm).join(' ');
+  if(phraseDone&&(raw.length<phraseDone||head!==seen))phraseDone=0;
+  const upto=raw.length;
+  for(let x=phraseDone;x<upto;x++){
+    const w=norm(raw[x]);
+    if(!w||STOP.has(w))continue;
     for(let i=S.cur;i<Math.min(items.length,S.cur+LOOK+1);i++){
-      const k=items[i].kws.findIndex((kw,j)=>!H[i].has(j)&&same(w,kw));
-      if(k>=0){H[i].add(k);break}
+      const k=items[i].kws.findIndex((kw,j)=>!S.hits[i].has(j)&&same(w,kw));
+      if(k>=0){S.hits[i].add(k);break}
     }
-    if(advance(H))moved=true;
+    advance(S.hits);
   }
-  if(final||moved){S.hits=H;tmp=null;phraseDone=final?0:ws.length}
-  else tmp=H;
-  showLive(text,final);
+  phraseDone=reset?0:Math.max(phraseDone,upto);
+  seen=reset?'':raw.slice(0,3).map(norm).join(' ');
+  showLive(text,final&&reset);
   draw();
 }
 
@@ -271,8 +277,8 @@ function drawPrev(){
   $('prev').innerHTML=items.length?items.map((it,i)=>itemHTML(it,i,null,'','')).join(''):'<small>Noch keine Stichpunkte.</small>';
 }
 
-function go(i){startClock();S.cur=Math.max(0,Math.min(items.length,i));phraseDone=0;tmp=null;draw()}
-function reset(){S.cur=0;S.hits=items.map(()=>new Set());tmp=null;phraseDone=0;finals='';tAcc=0;t0=null;lastCur=-1;$('live').textContent='Bereit.';draw();tick()}
+function go(i){startClock();S.cur=Math.max(0,Math.min(items.length,i));draw()}
+function reset(){S.cur=0;S.hits=items.map(()=>new Set());finals='';tAcc=0;t0=null;lastCur=-1;$('live').textContent='Bereit.';draw();tick()}
 
 function startClock(){if(t0===null)t0=Date.now()}
 function tick(){
@@ -295,8 +301,8 @@ const REASON={not_granted:'Mikrofon ist für diese Seite nicht erlaubt. Du kanns
 try{
   window.claude?.use?.('dictation').then(d=>{
     if(!d)return;dict=d;
-    d.onPartial(({text})=>{if(text)feed(text,false)});
-    d.onFinal(({text})=>feed(text,true));
+    d.onPartial(({text})=>{if(text)feed(text,false,false)});
+    d.onFinal(({text})=>feed(text,true,true));
     d.onState(({state,reason})=>{listening=state!=='idle';updMic();if(state==='listening')msg('');if(state==='idle'&&reason&&REASON[reason])msg(REASON[reason])});
   }).catch(()=>{});
 }catch(e){}
@@ -309,11 +315,17 @@ function blocked(){
 }
 function startNative(SR){
   try{
-    const r=new SR();rec=r;r.lang='de-DE';r.continuous=!isIOS;r.interimResults=true;r.maxAlternatives=1;
+    const r=new SR();rec=r;r.lang='de-DE';r.continuous=true;let last='';r.interimResults=true;r.maxAlternatives=1;
     r.onstart=()=>{fails=0;listening=true;msg('');updMic()};
-    r.onresult=e=>{for(let i=e.resultIndex;i<e.results.length;i++){const x=e.results[i];feed(x[0].transcript,x.isFinal)}};
+    r.onresult=e=>{
+      const res=[...e.results].map(x=>x[0].transcript.trim());
+      // Safari liefert teils den ganzen bisherigen Text in jedem Ergebnis erneut
+      const cum=res.length>1&&res.every((t,i)=>!i||t.startsWith(res[i-1]));
+      last=cum?res[res.length-1]:res.join(' ');
+      feed(last,e.results[e.results.length-1].isFinal,false);
+    };
     r.onerror=e=>{if(/not-allowed|service-not-allowed|audio-capture/.test(e.error))blocked();else if(e.error!=='no-speech'&&e.error!=='aborted')fails++};
-    r.onend=()=>{phraseDone=0;if(want&&rec===r){if(fails>5){want=false;listening=false;updMic();msg('Die Spracherkennung hat mehrmals abgebrochen. Nochmal auf „Zuhören starten“ tippen.');return}setTimeout(()=>{if(want&&rec===r)startNative(SR)},150)}else if(!want){listening=false;updMic()}};
+    r.onend=()=>{if(last)feed(last,true,true);last='';phraseDone=0;if(want&&rec===r){if(fails>5){want=false;listening=false;updMic();msg('Die Spracherkennung hat mehrmals abgebrochen. Nochmal auf „Zuhören starten“ tippen.');return}setTimeout(()=>{if(want&&rec===r)startNative(SR)},30)}else if(!want){listening=false;updMic()}};
     want=true;r.start();
   }catch(e){fails++;if(fails>5){want=false;listening=false;updMic();msg('Spracherkennung konnte nicht starten. Weiter geht es mit Tippen oder Pfeiltasten.')}else setTimeout(()=>{if(want)startNative(SR)},300)}
 }
