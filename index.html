@@ -195,6 +195,8 @@ function same(w,k){
   if(w.slice(0,pl)===k.slice(0,pl)&&Math.abs(w.length-k.length)<=4)return true;
   if(k.length>=6&&w.includes(k))return true;
   if(w.length>=6&&k.includes(w)&&w.length>=k.length*.6)return true;
+  // getrennt geschriebene Wortteile: "Simulations Software" ~ "Simulationssoftware"
+  if(w.length>=6&&k.length>=9&&(k.startsWith(w)||k.endsWith(w)))return true;
   if(k.length>=5&&Math.abs(w.length-k.length)<=2&&lev(w,k)<=(k.length>=8?2:1))return true;
   return false;
 }
@@ -222,6 +224,28 @@ function advance(H){
   }
   return moved;
 }
+// Wieder einfangen: Hat die App Zeilen verpasst, sucht sie in den zuletzt gehörten
+// Wörtern die Zeile, an der du gerade bist (bis RESCUE Zeilen voraus), und springt hin.
+const RECENT=14,RESCUE=6;let recent=[];
+function rescue(){
+  const end=Math.min(items.length-1,S.cur+RESCUE);
+  for(let j=S.cur+1;j<=end;j++){
+    const it=items[j],n=it.kws.length;if(!n)continue;
+    const found=new Set();
+    it.kws.forEach((kw,k)=>{if(recent.some(w=>same(w,kw)))found.add(k)});
+    let ok=found.size>=Math.min(2,n);
+    if(!ok&&found.size===1&&it.type!=='h'){
+      // ein einzelnes Wort reicht nur, wenn es lang ist und in keiner Zeile davor vorkommt
+      const kw=it.kws[[...found][0]];
+      ok=kw.length>=6&&!items.slice(S.cur,j).some(o=>o.kws.some(x=>same(kw,x)));
+    }
+    if(ok){
+      found.forEach(k=>S.hits[j].add(k));S.cur=j;recent=[];advance(S.hits);return true;
+    }
+  }
+  return false;
+}
+
 // Jedes erkannte Wort zählt sofort und bleibt gezählt. phraseDone = wie viele Wörter
 // des laufenden Textes schon verarbeitet sind. Auch das letzte Wort zählt sofort,
 // damit die App nach einer Sprechpause nicht auf das nächste Wort wartet.
@@ -234,11 +258,16 @@ function feed(text,final,reset){
   for(let x=phraseDone;x<upto;x++){
     const w=norm(raw[x]);
     if(!w||STOP.has(w))continue;
+    let used=false;
     for(let i=S.cur;i<Math.min(items.length,S.cur+LOOK+1);i++){
       const k=items[i].kws.findIndex((kw,j)=>!S.hits[i].has(j)&&same(w,kw));
-      if(k>=0){S.hits[i].add(k);break}
+      if(k>=0){S.hits[i].add(k);used=true;break}
     }
-    advance(S.hits);
+    // nur Wörter, die nirgends in der vorigen, aktuellen oder nächsten Zeile stehen,
+    // helfen beim Wiederfinden: sie zeigen, dass du schon weiter bist
+    if(!used&&!items.slice(Math.max(0,S.cur-1),S.cur+2).some(o=>o.tokens.some(t=>t.n&&same(w,t.n)))){recent.push(w);if(recent.length>RECENT)recent.shift()}
+    if(advance(S.hits))recent=[]; // normaler Fortschritt: alte Spuren verwerfen
+    else rescue();
   }
   phraseDone=reset?0:Math.max(phraseDone,upto);
   seen=reset?'':raw.slice(0,3).map(norm).join(' ');
@@ -277,7 +306,7 @@ function drawPrev(){
   $('prev').innerHTML=items.length?items.map((it,i)=>itemHTML(it,i,null,'','')).join(''):'<small>Noch keine Stichpunkte.</small>';
 }
 
-function go(i){startClock();S.cur=Math.max(0,Math.min(items.length,i));draw()}
+function go(i){startClock();recent=[];S.cur=Math.max(0,Math.min(items.length,i));draw()}
 function reset(){S.cur=0;S.hits=items.map(()=>new Set());finals='';tAcc=0;t0=null;lastCur=-1;$('live').textContent='Bereit.';draw();tick()}
 
 function startClock(){if(t0===null)t0=Date.now()}
